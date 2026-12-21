@@ -8876,37 +8876,20 @@ window.REF_API = 'https://api.neovida.ai';
     });
   }
 
-  function toTelegram(formData){
-    if (!formData) return Promise.reject(new Error('нет запасного канала'));
-    return fetch('https://api.telegram.org/bot8710283046:AAEX7RcTj0AfQNRm-yssusvvqyHqAPSHQns/sendMessage', {
-      method: 'POST',
-      body: formData
-    }).then(function(r){ return r.json(); }).then(function(data){
-      if (!data || !data.ok) throw new Error('телеграм не принял');
-      return true;
-    });
-  }
-
   /* Возвращает true, если заявка ушла хоть куда-то. */
-  window.__nvSendLead = async function(payload, formData){
-    /* Оба канала идут сразу и параллельно: у части провайдеров режется наш
-       адрес приёма, у части сам телеграм. Ждём любой сработавший, а не по
-       очереди, иначе человек лишние секунды смотрит на крутилку. */
-    var both = await Promise.allSettled([
-      toServer(payload),
-      toTelegram(formData),
-    ]);
-    if (both.some(function(r){ return r.status === 'fulfilled'; })) return true;
-
-    // Оба молчат. Сервер мог перезапускаться, это около восьми секунд.
-    var delays = [2000, 7000];
+  window.__nvSendLead = async function(payload){
+    /* Заявка идёт только на наш сервер: он пишет её в базу и сам шлёт
+       уведомление Альберту. Ключа бота в коде страницы больше нет
+       (утечка 21.12.2026). Сервер мог перезапускаться, это около восьми
+       секунд, поэтому три попытки, а дальше очередь браузера. */
+    var delays = [0, 2000, 7000];
     for (var i = 0; i < delays.length; i++) {
-      await sleep(delays[i]);
+      if (delays[i]) await sleep(delays[i]);
       try {
         await toServer(payload);
         return true;
       } catch (err) {
-        console.warn('[SIGNUP] повтор ' + (i + 1) + ' не прошёл:', err.message);
+        console.warn('[SIGNUP] попытка ' + (i + 1) + ' не прошла:', err.message);
       }
     }
     var queue = readQueue();
@@ -8914,6 +8897,49 @@ window.REF_API = 'https://api.neovida.ai';
     writeQueue(queue);
     return false;
   };
+
+  var ASK_QUEUE_KEY = 'nv_ask_queue';
+
+  function toNotify(text){
+    return fetch(window.REF_API + '/ref/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source: 'landing-question', text: text })
+    }).then(function(r){
+      if (!r.ok) throw new Error('сервер ответил ' + r.status);
+      return r.json();
+    }).then(function(data){
+      if (!data || !data.ok) throw new Error('сервер не принял вопрос');
+      return true;
+    });
+  }
+
+  window.__nvSendAsk = async function(text){
+    var delays = [0, 2000, 7000];
+    for (var i = 0; i < delays.length; i++) {
+      if (delays[i]) await sleep(delays[i]);
+      try { await toNotify(text); return true; }
+      catch (err) { console.warn('[ASK] попытка ' + (i + 1) + ' не прошла:', err.message); }
+    }
+    try {
+      var q = JSON.parse(localStorage.getItem(ASK_QUEUE_KEY) || '[]');
+      q.push({ text: text, at: Date.now() });
+      localStorage.setItem(ASK_QUEUE_KEY, JSON.stringify(q.slice(-10)));
+    } catch (_) {}
+    return false;
+  };
+
+  (function retryAskQueue(){
+    var q;
+    try { q = JSON.parse(localStorage.getItem(ASK_QUEUE_KEY) || '[]'); } catch (_) { q = []; }
+    if (!q.length) return;
+    var rest = [];
+    var chain = Promise.resolve();
+    q.forEach(function(item){
+      chain = chain.then(function(){ return toNotify(item.text).catch(function(){ rest.push(item); }); });
+    });
+    chain.then(function(){ try { localStorage.setItem(ASK_QUEUE_KEY, JSON.stringify(rest)); } catch (_) {} });
+  })();
 
   /* Отложенные заявки пробуем отправить при каждом заходе на сайт. */
   (function retryQueue(){
@@ -9147,48 +9173,14 @@ if ('scrollRestoration' in history) {
       submit.disabled = true;
       submit.classList.add('is-loading');
 
-      /* Отправка в Telegram-бот @neovida_managerbot напрямую.
-         Токен бота публичный в JS — для бота-уведомлятора без секретов
-         в чатах это приемлемо. Если будет спам — переедем на Apps Script
-         proxy с тем же интерфейсом. */
-      var TG_BOT_TOKEN = '8710283046:AAEX7RcTj0AfQNRm-yssusvvqyHqAPSHQns';
-      var TG_CHAT_ID = '329280773'; // Альберт Валеев
-
-      function tgEscape(s){
-        return String(s || '').replace(/[<>&]/g, function(c){
-          return { '<':'&lt;', '>':'&gt;', '&':'&amp;' }[c];
-        });
-      }
-
-      var tgText =
-        '🟢 <b>Новая заявка · ' + (isOffline ? 'офлайн 12.01' : 'онлайн 06.02') + ' · ' + fmtLabel + '</b>\n\n' +
-        '<b>Формат:</b> ' + tgEscape(fmtHuman) + '\n' +
-        '<b>Имя:</b> ' + tgEscape(name) + '\n' +
-        '<b>Город:</b> ' + tgEscape(city) + '\n' +
-        '<b>Телефон:</b> ' + tgEscape(phone) + '\n' +
-        (telegram ? '<b>Telegram:</b> ' + tgEscape(telegram) + '\n' : '') +
-        '\n<i>с лендинга «ИИ. Новая реальность»</i>\n' +
-        '<code>' + tgEscape(payload.timestamp) + '</code>';
-
-      var formData = new FormData();
-      formData.append('chat_id', TG_CHAT_ID);
-      formData.append('parse_mode', 'HTML');
-      formData.append('text', tgText);
-      formData.append('disable_web_page_preview', 'true');
-
-      /* Заявка уходит на сервер партнёрской программы: он привязывает её
-         к партнёру и сам шлёт уведомление Альберту и партнёру. Если сервер
-         недоступен, заявка идёт напрямую в Telegram, как раньше, чтобы
-         не потеряться. */
       /* Заявка не имеет права потеряться. Порядок такой:
          1. три попытки достучаться до нашего сервера (он мог
-            перезапускаться, это секунды);
-         2. если не вышло, шлём напрямую в Telegram;
-         3. если и это не вышло, кладём заявку в очередь браузера и честно
-            говорим человеку, что отправка не прошла, с прямой ссылкой на
-            Telegram. Молчаливое «Спасибо» поверх потерянной заявки хуже
-            любой технической ошибки. */
-      window.__nvSendLead(payload, formData).then(function(ok){
+            перезапускаться, это секунды); сервер сам пишет Альберту;
+         2. если не вышло, кладём заявку в очередь браузера (уйдёт при
+            следующем заходе) и честно говорим человеку, что отправка не
+            прошла, с прямой ссылкой на Telegram. Молчаливое «Спасибо»
+            поверх потерянной заявки хуже любой технической ошибки. */
+      window.__nvSendLead(payload).then(function(ok){
         submit.disabled = false;
         submit.classList.remove('is-loading');
         if (ok) {
@@ -9641,45 +9633,23 @@ if ('scrollRestoration' in history) {
       }
       if (!ok) return;
 
-      // Telegram-бот тот же — переиспользуем токен
-      var TG_BOT_TOKEN = '8710283046:AAEX7RcTj0AfQNRm-yssusvvqyHqAPSHQns';
-      var TG_CHAT_ID = '329280773';
-
-      function tgEscape(s){
-        return String(s || '').replace(/[<>&]/g, function(c){
-          return { '<':'&lt;', '>':'&gt;', '&':'&amp;' }[c];
-        });
-      }
-
-      var tgText =
-        '💬 <b>Вопрос с лендинга</b>\n\n' +
-        '<b>Имя:</b> ' + tgEscape(name) + '\n' +
-        '<b>Telegram:</b> ' + tgEscape(telegram) + '\n' +
-        (askFmtVal ? '<b>Интересует формат:</b> ' + tgEscape(askFmtVal) + '\n' : '') +
-        '\n<b>Вопрос:</b>\n' + tgEscape(question) + '\n\n' +
-        '<i>с лендинга «ИИ. Новая реальность» · маскот-чат</i>';
-
-      var formData = new FormData();
-      formData.append('chat_id', TG_CHAT_ID);
-      formData.append('parse_mode', 'HTML');
-      formData.append('text', tgText);
-      formData.append('disable_web_page_preview', 'true');
+      /* Вопрос уходит на наш сервер, он сам пишет Альберту. Ключа бота
+         в коде страницы нет (утечка 21.12.2026). Не дошло с трёх попыток:
+         вопрос ждёт в браузере и уйдёт при следующем заходе. */
+      var askText =
+        'Имя: ' + name + '\n' +
+        'Telegram: ' + telegram + '\n' +
+        (askFmtVal ? 'Интересует формат: ' + askFmtVal + '\n' : '') +
+        '\nВопрос:\n' + question;
 
       submit.disabled = true;
       submit.classList.add('is-loading');
 
-      fetch('https://api.telegram.org/bot' + TG_BOT_TOKEN + '/sendMessage', {
-        method: 'POST', body: formData
-      }).then(function(r){ return r.json(); })
-        .then(function(data){
-          if (!data || !data.ok) console.warn('[ASK] Telegram error:', data);
-        })
-        .catch(function(err){ console.warn('[ASK] fetch error:', err); })
-        .finally(function(){
-          submit.disabled = false;
-          submit.classList.remove('is-loading');
-          showThanks(name);
-        });
+      window.__nvSendAsk(askText).finally(function(){
+        submit.disabled = false;
+        submit.classList.remove('is-loading');
+        showThanks(name);
+      });
 
       setTimeout(function(){
         if (submit.classList.contains('is-loading')){
